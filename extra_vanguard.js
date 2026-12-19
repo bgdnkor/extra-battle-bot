@@ -1,10 +1,11 @@
-// Extra Vanguard — original Season 3 ("Combined Arms") tactical controller for battle.training
+// Extra Vanguard v3 — Season 3 ("Combined Arms") tactical controller for battle.training
 // Features:
 //  - Multi-source terrain-weighted Dijkstra distance fields computed in hello() (zero building collisions)
-//  - Adaptive squad drafting (MBT + APC + Scout + Drone / Double-MBT)
-//  - Exact tile-level LOS, forest-depth, smoke, and friendly-fire line-of-fire checks
-//  - Predictive target lead + halt-to-fire 0-dispersion stabilization
-//  - Front-armor facing, incoming artillery evasion, anti-air separation, and objective timing (centreOpensAt)
+//  - Adaptive squad drafting (MBT + MBT + Scout + Drone on Nature; MBT + APC + APC + Drone on City/Bridge)
+//  - Team-wide focus-fire coordination (concentrate all guns on one killable target)
+//  - Strict 0-dispersion halt-to-fire stabilization & tighter long-range aim tolerance
+//  - Dynamic objective macro (hold centre + flanks, push unowned flanks when centre is secure, anti-clumping)
+//  - Front-armor facing, incoming artillery evasion, anti-air separation, and recon-to-last-contact drone
 
 const FP = 65536;
 const FULL = 4096;
@@ -217,8 +218,8 @@ function predictTarget(shooter, contact, spec) {
   const rad = (contact.heading / FULL) * TWO_PI;
   const vx = Math.cos(rad) * (contact.speed || 0);
   const vy = Math.sin(rad) * (contact.speed || 0);
-  const lx = clamp(Math.round(contact.x + vx * flightTicks * 0.85), FP, (W - 1) * FP);
-  const ly = clamp(Math.round(contact.y + vy * flightTicks * 0.85), FP, (H - 1) * FP);
+  const lx = clamp(Math.round(contact.x + vx * flightTicks * 0.95), FP, (W - 1) * FP);
+  const ly = clamp(Math.round(contact.y + vy * flightTicks * 0.95), FP, (H - 1) * FP);
   return [lx, ly];
 }
 
@@ -230,17 +231,32 @@ function canHitAir(spec) {
   return spec.gun.mode === "direct";
 }
 
-function steerToPoint(u, spec, gx, gy, reverseAllowed) {
+function steerToPoint(u, spec, gx, gy, reverseAllowed, allUnits) {
   const want = angleTo(u.x, u.y, gx, gy);
-  // Check forward passability; fan out if blocked
+  // Check forward passability & ally collision avoidance; fan out if blocked
   const offsets = [0, 256, -256, 512, -512, 853, -853, 1195, -1195];
   let chosen = want;
   for (const off of offsets) {
     const a = (want + off) & (FULL - 1);
     const rad = (a / FULL) * TWO_PI;
-    const ok1 = posPassable(u.x + Math.cos(rad) * FP * 1.1, u.y + Math.sin(rad) * FP * 1.1);
-    const ok2 = posPassable(u.x + Math.cos(rad) * FP * 2.0, u.y + Math.sin(rad) * FP * 2.0);
-    if (ok1 && ok2) {
+    const p1x = u.x + Math.cos(rad) * FP * 1.1;
+    const p1y = u.y + Math.sin(rad) * FP * 1.1;
+    const p2x = u.x + Math.cos(rad) * FP * 2.0;
+    const p2y = u.y + Math.sin(rad) * FP * 2.0;
+    const ok1 = posPassable(p1x, p1y);
+    const ok2 = posPassable(p2x, p2y);
+    if (!ok1 || !ok2) continue;
+    let allyBlocked = false;
+    if (allUnits) {
+      for (const ally of allUnits) {
+        if (!ally.alive || ally.id === u.id || ally.kind === "drone") continue;
+        if (dist(p1x, p1y, ally.x, ally.y) < FP * 1.35) {
+          allyBlocked = true;
+          break;
+        }
+      }
+    }
+    if (!allyBlocked) {
       chosen = a;
       break;
     }
@@ -261,7 +277,40 @@ function steerToPoint(u, spec, gx, gy, reverseAllowed) {
   return { steer, throttle };
 }
 
-function pickBestTarget(u, spec, contacts, smokes, allUnits) {
+function choosePrimaryTarget(groundUnits, contacts, smokes, allUnits) {
+  if (!contacts || contacts.length === 0) return null;
+  let bestId = null;
+  let bestScore = -1e9;
+  for (const c of contacts) {
+    let shooters = 0;
+    let minD = Infinity;
+    const targetIsAir = c.kind === "drone";
+    for (const u of groundUnits) {
+      const spec = rules.units[u.kind];
+      if (!spec?.gun || spec.gun.mode !== "direct") continue;
+      if (targetIsAir && !canHitAir(spec)) continue;
+      const d = dist(u.x, u.y, c.x, c.y);
+      if (d < minD) minD = d;
+      if (d <= spec.gun.maxRange * 1.05 && hasClearShot(u.x, u.y, c.x, c.y, smokes, targetIsAir) && !hasFriendlyInLine(u, c.x, c.y, allUnits)) {
+        shooters++;
+      }
+    }
+    if (shooters === 0) continue;
+    const hpRatio = (c.hpFrac ?? FP) / FP;
+    let s = shooters * 550 + (1 - hpRatio) * 500 - (minD / FP) * 10;
+    if (c.kind === "artillery" || c.kind === "missile") s += 300;
+    else if (c.kind === "mbt") s += 240;
+    else if (c.kind === "apc") s += 200;
+    else if (c.kind === "scout") s += 120;
+    if (s > bestScore) {
+      bestScore = s;
+      bestId = c.id;
+    }
+  }
+  return bestId;
+}
+
+function pickBestTarget(u, spec, contacts, smokes, allUnits, primaryTargetId) {
   const isAirGun = canHitAir(spec);
   const maxR = spec.gun?.maxRange || (FP * 18);
   let best = null;
@@ -277,17 +326,20 @@ function pickBestTarget(u, spec, contacts, smokes, allUnits) {
     const inRange = d <= maxR;
     let score = 1000 - (d / FP) * 14;
     if (inRange) score += 450;
-    if (clear) score += 500;
+    if (clear) score += 520;
+    if (primaryTargetId !== null && c.id === primaryTargetId && inRange && clear) {
+      score += 750; // Strong team focus-fire
+    }
     // Focus-fire low HP enemies
     const hpRatio = (c.hpFrac ?? FP) / FP;
-    score += (1 - hpRatio) * 350;
+    score += (1 - hpRatio) * 420;
     // Prioritize high-threat targets
     if (c.kind === "artillery" || c.kind === "missile") score += 260;
+    else if (c.kind === "mbt") score += 180;
     else if (c.kind === "apc") score += 170;
-    else if (c.kind === "mbt") score += 140;
     else if (c.kind === "drone" && isAirGun) score += 240;
 
-    if (hasFriendlyInLine(u, c.x, c.y, allUnits)) score -= 600;
+    if (hasFriendlyInLine(u, c.x, c.y, allUnits)) score -= 650;
     if (score > bestScore) {
       bestScore = score;
       best = c;
@@ -297,10 +349,11 @@ function pickBestTarget(u, spec, contacts, smokes, allUnits) {
 }
 
 function isCentreObj(obj) {
+  if ((obj.weight || 1) >= 3) return true;
   return Math.abs(obj.x - (W * FP) / 2) < FP * 10 && Math.abs(obj.y - (H * FP) / 2) < FP * 10;
 }
 
-function assignObjectives(groundUnits, objectives, tick, score) {
+function assignObjectives(groundUnits, objectives, tick, score, contacts) {
   const assignment = new Map();
   if (!objectives || objectives.length === 0 || groundUnits.length === 0) return assignment;
 
@@ -321,7 +374,6 @@ function assignObjectives(groundUnits, objectives, tick, score) {
   const homeFlank = flanks.length > 0 ? flanks[0] : -1;
   const enemyFlank = flanks.length > 1 ? flanks[flanks.length - 1] : -1;
 
-  // Helper: path distance from unit to objective
   const pathDist = (u, oi) => {
     const utx = clamp(Math.floor(u.x / FP), 0, W - 1);
     const uty = clamp(Math.floor(u.y / FP), 0, H - 1);
@@ -329,42 +381,61 @@ function assignObjectives(groundUnits, objectives, tick, score) {
     return f ? f[uty * W + utx] : Math.round(dist(u.x, u.y, objectives[oi].x, objectives[oi].y) / FP) * 10;
   };
 
-  // Pick a dedicated home-flank holder (prefer apc, then scout, then closest unit)
-  let remaining = [...groundUnits];
-  if (homeFlank >= 0 && remaining.length >= 2) {
-    let holder = null;
-    let bestHScore = -1e9;
-    for (const u of remaining) {
-      const pd = pathDist(u, homeFlank);
-      let s = -pd;
-      if (u.kind === "apc") s += 400;
-      else if (u.kind === "scout") s += 300;
-      if (dist(u.x, u.y, objectives[homeFlank].x, objectives[homeFlank].y) <= (objectives[homeFlank].radius || FP * 5)) {
-        s += 250; // Sticky holder already on home flank
-      }
-      if (s > bestHScore) {
-        bestHScore = s;
-        holder = u;
-      }
+  const hasEnemyNear = (obj, radiusTiles) => {
+    for (const c of contacts || []) {
+      if (c.kind === "drone") continue;
+      if (dist(c.x, c.y, obj.x, obj.y) < FP * radiusTiles) return true;
     }
-    if (holder) {
-      assignment.set(holder.id, homeFlank);
-      remaining = remaining.filter((u) => u.id !== holder.id);
+    return false;
+  };
+
+  let remaining = [...groundUnits];
+
+  // 1. Dedicated home-flank holder when homeFlank exists and we have 2+ units
+  if (homeFlank >= 0 && remaining.length >= 2) {
+    const hObj = objectives[homeFlank];
+    const hOwned = hObj.owner === side && hObj.state === "held";
+    const hThreat = hasEnemyNear(hObj, 22);
+    // Always keep a holder if not owned or threatened, or if we have 3+ units
+    if (!hOwned || hThreat || remaining.length >= 3) {
+      let holder = null;
+      let bestHScore = -1e9;
+      for (const u of remaining) {
+        const pd = pathDist(u, homeFlank);
+        let s = -pd;
+        if (u.kind === "apc") s += 380;
+        else if (u.kind === "scout") s += 320;
+        if (dist(u.x, u.y, hObj.x, hObj.y) <= (hObj.radius || FP * 5)) {
+          s += 300;
+        }
+        if (s > bestHScore) {
+          bestHScore = s;
+          holder = u;
+        }
+      }
+      if (holder) {
+        assignment.set(holder.id, homeFlank);
+        remaining = remaining.filter((u) => u.id !== holder.id);
+      }
     }
   }
 
-  // Assign remaining units:
-  // - If centre exists and is active, push & hold centre with main combat force!
-  // - If centre is held by us and we have 2+ units left and are behind on score, send 1 to enemy flank.
-  // - Before centre opens, stage at centre (if close to opening) or push enemy flank / home flank.
+  // 2. Main combat force: centre + aggressive flank capture when centre is secure
   if (centreIdx >= 0 && centreActive) {
     const cObj = objectives[centreIdx];
-    const behind = score && score[side] < score[1 - side];
-    for (let i = 0; i < remaining.length; i++) {
-      const u = remaining[i];
-      if (i === remaining.length - 1 && remaining.length >= 2 && cObj.owner === side && cObj.state === "held" && behind && enemyFlank >= 0) {
-        assignment.set(u.id, enemyFlank);
-      } else {
+    const cSecure = cObj.owner === side && cObj.state === "held" && !hasEnemyNear(cObj, 22);
+    const eObj = enemyFlank >= 0 ? objectives[enemyFlank] : null;
+    const needEnemyFlank = eObj && (eObj.owner !== side || eObj.state !== "held");
+
+    if (cSecure && needEnemyFlank && remaining.length >= 2) {
+      // Keep closest unit on centre, send the rest to capture enemyFlank!
+      remaining.sort((a, b) => pathDist(a, centreIdx) - pathDist(b, centreIdx));
+      assignment.set(remaining[0].id, centreIdx);
+      for (let i = 1; i < remaining.length; i++) {
+        assignment.set(remaining[i].id, enemyFlank);
+      }
+    } else {
+      for (const u of remaining) {
         assignment.set(u.id, centreIdx);
       }
     }
@@ -372,7 +443,7 @@ function assignObjectives(groundUnits, objectives, tick, score) {
     // Stage near centre just before it opens
     for (const u of remaining) assignment.set(u.id, centreIdx);
   } else {
-    // Early game or no-centre map: contest enemy flank with combat units (or home flank if only 1 unit)
+    // Early game or no-centre map: capture unowned flank
     const targetObj = enemyFlank >= 0 ? enemyFlank : (homeFlank >= 0 ? homeFlank : centreIdx);
     for (const u of remaining) {
       if (targetObj >= 0) assignment.set(u.id, targetObj);
@@ -464,7 +535,8 @@ globalThis.controller = {
     const orders = [];
     const aliveUnits = o.units.filter((u) => u.alive);
     const groundUnits = aliveUnits.filter((u) => u.kind !== "drone");
-    const objAssign = assignObjectives(groundUnits, o.objectives, o.tick, o.score);
+    const objAssign = assignObjectives(groundUnits, o.objectives, o.tick, o.score, o.contacts || []);
+    const primaryTargetId = choosePrimaryTarget(groundUnits, o.contacts || [], o.smokes || [], o.units);
 
     for (const u of aliveUnits) {
       const spec = rules.units[u.kind];
@@ -510,11 +582,23 @@ globalThis.controller = {
           gx = clamp(u.x + Math.cos(rad) * FP * 10, FP * 4, (W - 4) * FP);
           gy = clamp(u.y + Math.sin(rad) * FP * 10, FP * 4, (H - 4) * FP);
         } else {
-          // Orbit centre or contested objective where our main force is fighting
+          // Orbit unowned/contested objective or search last contact when no enemies visible
           const objs = o.objectives || [];
           let focusObj = null;
-          for (const obj of objs) {
-            if (isCentreObj(obj)) { focusObj = obj; break; }
+          if ((o.contacts || []).length === 0) {
+            // Check fresh last contact
+            let freshest = null;
+            for (const lc of lastContacts.values()) {
+              if (o.tick - lc.tick < 450 && (!freshest || lc.tick > freshest.tick)) freshest = lc;
+            }
+            if (freshest) {
+              focusObj = { x: freshest.x, y: freshest.y };
+            }
+          }
+          if (!focusObj) {
+            for (const obj of objs) {
+              if (isCentreObj(obj)) { focusObj = obj; break; }
+            }
           }
           if (!focusObj && objs.length > 0) {
             focusObj = objs[Math.floor(o.tick / 300) % objs.length];
@@ -537,7 +621,7 @@ globalThis.controller = {
       }
 
       // 3. Target acquisition & weapon firing
-      const target = pickBestTarget(u, spec, o.contacts || [], o.smokes || [], o.units);
+      const target = pickBestTarget(u, spec, o.contacts || [], o.smokes || [], o.units, primaryTargetId);
       let shouldHaltToFire = false;
 
       if (target && spec.gun && spec.gun.mode === "direct") {
@@ -549,12 +633,16 @@ globalThis.controller = {
         const clear = hasClearShot(u.x, u.y, target.x, target.y, o.smokes || [], target.kind === "drone");
         const ff = hasFriendlyInLine(u, lx, ly, o.units);
 
-        // Stabilize hull for 0-dispersion precision shot when almost reloaded
-        if (d <= spec.gun.maxRange && clear && !ff && u.reload <= 3 && !dodgeGoal) {
+        // Stabilize hull earlier for true 0-dispersion precision shot
+        const haltTicks = u.kind === "mbt" ? 7 : 4;
+        if (d <= spec.gun.maxRange && clear && !ff && u.reload <= haltTicks && !dodgeGoal) {
           shouldHaltToFire = true;
         }
-        if (u.reload === 0 && d <= spec.gun.maxRange && aimErr <= (spec.gun.aimTolerance || 64) && clear && !ff) {
-          // Conserve MBT finite ammo if target is nearly out of range & we are moving fast
+        const tol = (u.kind === "mbt" && d > FP * 12)
+          ? Math.min(spec.gun.aimTolerance || 64, 28)
+          : (spec.gun.aimTolerance || 64);
+        const steadyOk = u.kind !== "mbt" || d <= FP * 10 || Math.abs(u.speed || 0) <= FP * 0.05 || u.hp <= 25;
+        if (u.reload === 0 && d <= spec.gun.maxRange && aimErr <= tol && clear && !ff && steadyOk) {
           if (u.ammo !== 0) {
             order.fire = true;
           }
@@ -586,7 +674,7 @@ globalThis.controller = {
         st.ly = u.y;
 
         if (dodgeGoal) {
-          const mv = steerToPoint(u, spec, dodgeGoal[0], dodgeGoal[1], false);
+          const mv = steerToPoint(u, spec, dodgeGoal[0], dodgeGoal[1], false, o.units);
           order.steer = mv.steer;
           order.throttle = mv.throttle;
         } else if (st.count > 24) {
@@ -601,14 +689,14 @@ globalThis.controller = {
           // Resupply empty MBT at spawn
           const step = stepFromField(spawnField, u.x, u.y);
           if (step) {
-            const mv = steerToPoint(u, spec, step[0], step[1], false);
+            const mv = steerToPoint(u, spec, step[0], step[1], false, o.units);
             order.steer = mv.steer;
             order.throttle = mv.throttle;
           }
         } else if (shouldHaltToFire) {
           // Zero-dispersion steady shot + angle MBT front armor toward threat
           order.throttle = 0;
-          if (u.kind === "mbt" && target && u.reload > 1) {
+          if (u.kind === "mbt" && target && u.reload > 2) {
             const toEnemy = angleTo(u.x, u.y, target.x, target.y);
             const diff = angDiff(u.heading, toEnemy);
             order.steer = Math.abs(diff) > 128 ? clamp(Math.round((diff / Math.max(1, spec.turnRate)) * FP), -FP, FP) : 0;
@@ -634,7 +722,7 @@ globalThis.controller = {
             } else if (objFields[objIdx]) {
               const step = stepFromField(objFields[objIdx], u.x, u.y);
               if (step) {
-                const mv = steerToPoint(u, spec, step[0], step[1], false);
+                const mv = steerToPoint(u, spec, step[0], step[1], false, o.units);
                 order.steer = mv.steer;
                 order.throttle = mv.throttle;
                 moved = true;
@@ -645,7 +733,7 @@ globalThis.controller = {
           if (!moved && target && spec.gun?.mode === "direct") {
             const d = dist(u.x, u.y, target.x, target.y);
             if (d > spec.gun.maxRange * 0.85) {
-              const mv = steerToPoint(u, spec, target.x, target.y, false);
+              const mv = steerToPoint(u, spec, target.x, target.y, false, o.units);
               order.steer = mv.steer;
               order.throttle = mv.throttle;
             } else if (u.kind === "mbt") {
