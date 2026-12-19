@@ -22,11 +22,11 @@ Tested across all three Season 3 map families against all four house bots (`braw
 
 | Map Family | Games | Win Rate | vs `house-starter` | Refused Orders | Building Blocks |
 |---|---:|---:|---:|---:|---:|
-| **Nature** (70% mix) | 80 | **86.3%** (69-11) | **17-3** (85%) | 0.0 | 0.0% |
-| **Bridge** (10% mix) | 48 | **58.3%** (28-20) | **9-3** (75%) | 0.0 | 0.1% |
-| **City** (20% mix) | 48 | **47.9%** (23-25) | **8-4** (67%) | 0.0 | 0.6% |
+| **Nature** (70% mix) | 96 | **83.3%** (80-16) | **18-6** (75%) | 0.0 | 0.0% |
+| **Bridge** (10% mix) | 96 | **75.0%** (72-24) | **19-5** (79%) | 0.0 | 0.3% |
+| **City** (20% mix) | 96 | **76.0%** (73-23) | **20-4** (83%) | 0.0 | 0.6% |
 
-Server smoke test (`ver_b3956c157401`): `nature`, `city`, and `bridge` all passed with `0` failures, `0` timeouts, `0` exceptions, and `0%` `blocked_share`.
+Server smoke test (`ver_bc2521764e76`): `nature`, `city`, and `bridge` all passed with `0` failures, `0` timeouts, `0` exceptions, and `<=0.6%` `blocked_share`.
 
 ## Run Locally
 
