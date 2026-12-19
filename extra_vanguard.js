@@ -296,44 +296,90 @@ function pickBestTarget(u, spec, contacts, smokes, allUnits) {
   return best;
 }
 
-function selectObjectiveIndex(u, objectives, tick, unitSlot) {
-  if (!objectives || objectives.length === 0) return -1;
+function isCentreObj(obj) {
+  return Math.abs(obj.x - (W * FP) / 2) < FP * 10 && Math.abs(obj.y - (H * FP) / 2) < FP * 10;
+}
+
+function assignObjectives(groundUnits, objectives, tick, score) {
+  const assignment = new Map();
+  if (!objectives || objectives.length === 0 || groundUnits.length === 0) return assignment;
+
   const centreOpensAt = rules.centreOpensAt ?? 0;
-  const utx = clamp(Math.floor(u.x / FP), 0, W - 1);
-  const uty = clamp(Math.floor(u.y / FP), 0, H - 1);
-  const uidx = uty * W + utx;
+  const centreActive = tick >= centreOpensAt - 120;
+  const sp = map.spawns?.[side] || [W / 2, H / 2];
+  const spx = sp[0] * FP;
+  const spy = sp[1] * FP;
 
-  let bestIdx = -1;
-  let bestScore = -1e9;
+  let centreIdx = -1;
+  const flanks = [];
   for (let i = 0; i < objectives.length; i++) {
-    const obj = objectives[i];
-    const isCentre = Math.abs(obj.x - (W * FP) / 2) < FP * 8 && Math.abs(obj.y - (H * FP) / 2) < FP * 8;
-    // Don't camp centre too early before it unlocks
-    if (isCentre && tick < centreOpensAt - 120) continue;
+    if (isCentreObj(objectives[i])) centreIdx = i;
+    else flanks.push(i);
+  }
+  // Sort flanks by distance from our spawn (flanks[0] = home flank, flanks[1] = enemy flank)
+  flanks.sort((a, b) => dist(spx, spy, objectives[a].x, objectives[a].y) - dist(spx, spy, objectives[b].x, objectives[b].y));
+  const homeFlank = flanks.length > 0 ? flanks[0] : -1;
+  const enemyFlank = flanks.length > 1 ? flanks[flanks.length - 1] : -1;
 
-    const field = objFields[i];
-    const pathD = field ? field[uidx] : Math.round(dist(u.x, u.y, obj.x, obj.y) / FP) * 10;
-    if (pathD >= 0x3fffffff) continue;
+  // Helper: path distance from unit to objective
+  const pathDist = (u, oi) => {
+    const utx = clamp(Math.floor(u.x / FP), 0, W - 1);
+    const uty = clamp(Math.floor(u.y / FP), 0, H - 1);
+    const f = objFields[oi];
+    return f ? f[uty * W + utx] : Math.round(dist(u.x, u.y, objectives[oi].x, objectives[oi].y) / FP) * 10;
+  };
 
-    let w = obj.weight || 1;
-    if (isCentre && tick >= centreOpensAt - 120) w *= 1.35;
-    if (obj.owner === side && obj.state === "held") {
-      // Hold with APC if already inside, otherwise deprioritize
-      const inRad = dist(u.x, u.y, obj.x, obj.y) <= (obj.radius || FP * 5);
-      if (u.kind === "apc" && inRad) return i;
-      w *= 0.28;
-    } else if (obj.owner !== null && obj.owner !== side) {
-      w *= 1.35; // Stealing enemy point is 2x swing
+  // Pick a dedicated home-flank holder (prefer apc, then scout, then closest unit)
+  let remaining = [...groundUnits];
+  if (homeFlank >= 0 && remaining.length >= 2) {
+    let holder = null;
+    let bestHScore = -1e9;
+    for (const u of remaining) {
+      const pd = pathDist(u, homeFlank);
+      let s = -pd;
+      if (u.kind === "apc") s += 400;
+      else if (u.kind === "scout") s += 300;
+      if (dist(u.x, u.y, objectives[homeFlank].x, objectives[homeFlank].y) <= (objectives[homeFlank].radius || FP * 5)) {
+        s += 250; // Sticky holder already on home flank
+      }
+      if (s > bestHScore) {
+        bestHScore = s;
+        holder = u;
+      }
     }
-    // Slight spread across units so they don't all pile on one flank early
-    const spreadBonus = ((unitSlot + i) % objectives.length === 0 && tick < 400) ? 0.25 : 0;
-    const score = (w + spreadBonus) * 100 / (15 + pathD / 10);
-    if (score > bestScore) {
-      bestScore = score;
-      bestIdx = i;
+    if (holder) {
+      assignment.set(holder.id, homeFlank);
+      remaining = remaining.filter((u) => u.id !== holder.id);
     }
   }
-  return bestIdx;
+
+  // Assign remaining units:
+  // - If centre exists and is active, push & hold centre with main combat force!
+  // - If centre is held by us and we have 2+ units left and are behind on score, send 1 to enemy flank.
+  // - Before centre opens, stage at centre (if close to opening) or push enemy flank / home flank.
+  if (centreIdx >= 0 && centreActive) {
+    const cObj = objectives[centreIdx];
+    const behind = score && score[side] < score[1 - side];
+    for (let i = 0; i < remaining.length; i++) {
+      const u = remaining[i];
+      if (i === remaining.length - 1 && remaining.length >= 2 && cObj.owner === side && cObj.state === "held" && behind && enemyFlank >= 0) {
+        assignment.set(u.id, enemyFlank);
+      } else {
+        assignment.set(u.id, centreIdx);
+      }
+    }
+  } else if (centreIdx >= 0 && tick >= centreOpensAt - 260) {
+    // Stage near centre just before it opens
+    for (const u of remaining) assignment.set(u.id, centreIdx);
+  } else {
+    // Early game or no-centre map: contest enemy flank with combat units (or home flank if only 1 unit)
+    const targetObj = enemyFlank >= 0 ? enemyFlank : (homeFlank >= 0 ? homeFlank : centreIdx);
+    for (const u of remaining) {
+      if (targetObj >= 0) assignment.set(u.id, targetObj);
+    }
+  }
+
+  return assignment;
 }
 
 globalThis.controller = {
@@ -417,7 +463,8 @@ globalThis.controller = {
 
     const orders = [];
     const aliveUnits = o.units.filter((u) => u.alive);
-    let groundSlot = 0;
+    const groundUnits = aliveUnits.filter((u) => u.kind !== "drone");
+    const objAssign = assignObjectives(groundUnits, o.objectives, o.tick, o.score);
 
     for (const u of aliveUnits) {
       const spec = rules.units[u.kind];
@@ -463,14 +510,19 @@ globalThis.controller = {
           gx = clamp(u.x + Math.cos(rad) * FP * 10, FP * 4, (W - 4) * FP);
           gy = clamp(u.y + Math.sin(rad) * FP * 10, FP * 4, (H - 4) * FP);
         } else {
-          // Orbit contested/enemy objective or sweep forward ahead of MBTs
+          // Orbit centre or contested objective where our main force is fighting
           const objs = o.objectives || [];
-          const pickIdx = objs.length > 0 ? Math.floor(o.tick / 260) % objs.length : -1;
-          if (pickIdx >= 0) {
-            const obj = objs[pickIdx];
+          let focusObj = null;
+          for (const obj of objs) {
+            if (isCentreObj(obj)) { focusObj = obj; break; }
+          }
+          if (!focusObj && objs.length > 0) {
+            focusObj = objs[Math.floor(o.tick / 300) % objs.length];
+          }
+          if (focusObj) {
             const ang = ((o.tick * 12) % FULL) / FULL * TWO_PI;
-            gx = clamp(obj.x + Math.cos(ang) * FP * 11, FP * 4, (W - 4) * FP);
-            gy = clamp(obj.y + Math.sin(ang) * FP * 11, FP * 4, (H - 4) * FP);
+            gx = clamp(focusObj.x + Math.cos(ang) * FP * 11, FP * 4, (W - 4) * FP);
+            gy = clamp(focusObj.y + Math.sin(ang) * FP * 11, FP * 4, (H - 4) * FP);
           }
         }
         if (o.canMove) {
@@ -483,8 +535,6 @@ globalThis.controller = {
         orders.push(order);
         continue;
       }
-
-      const mySlot = groundSlot++;
 
       // 3. Target acquisition & weapon firing
       const target = pickBestTarget(u, spec, o.contacts || [], o.smokes || [], o.units);
@@ -513,13 +563,21 @@ globalThis.controller = {
 
       // 4. Movement & positioning
       if (o.canMove) {
-        // Track stuck state
+        const objIdx = objAssign.has(u.id) ? objAssign.get(u.id) : -1;
+        const assignedObj = objIdx >= 0 ? o.objectives[objIdx] : null;
+        const inZone = assignedObj ? dist(u.x, u.y, assignedObj.x, assignedObj.y) <= Math.max(FP * 2.5, (assignedObj.radius || FP * 4) * 0.8) : false;
+
+        // Track stuck state (never count as stuck when intentionally holding objective or halted to fire)
         let st = stuckTicks.get(u.id);
         if (!st) {
           st = { lx: u.x, ly: u.y, count: 0, dir: (u.id % 2 === 0 ? 1 : -1) };
           stuckTicks.set(u.id, st);
         }
-        if (u.blocked || (dist(u.x, u.y, st.lx, st.ly) < FP * 0.08 && !shouldHaltToFire)) {
+        if (inZone || shouldHaltToFire) {
+          st.count = 0;
+        } else if (u.blocked) {
+          st.count += 2;
+        } else if (dist(u.x, u.y, st.lx, st.ly) < FP * 0.03) {
           st.count++;
         } else {
           st.count = 0;
@@ -531,11 +589,11 @@ globalThis.controller = {
           const mv = steerToPoint(u, spec, dodgeGoal[0], dodgeGoal[1], false);
           order.steer = mv.steer;
           order.throttle = mv.throttle;
-        } else if (st.count > 18) {
+        } else if (st.count > 24) {
           // Unstick maneuver: brief reverse + turn
           order.throttle = -FP;
           order.steer = st.dir * FP;
-          if (st.count > 34) {
+          if (st.count > 38) {
             st.count = 0;
             st.dir = -st.dir;
           }
@@ -558,23 +616,22 @@ globalThis.controller = {
             order.steer = 0;
           }
         } else {
-          // Navigate to best objective via precomputed Dijkstra field
-          const objIdx = selectObjectiveIndex(u, o.objectives, o.tick, mySlot);
+          // Navigate to assigned objective via precomputed Dijkstra field
           let moved = false;
 
-          if (objIdx >= 0) {
-            const obj = o.objectives[objIdx];
-            const dObj = dist(u.x, u.y, obj.x, obj.y);
-            const inZone = dObj <= Math.max(FP * 2.5, (obj.radius || FP * 4) * 0.7);
-
-            if (inZone && target) {
-              // Hold objective while angling front armor to enemy
+          if (assignedObj) {
+            if (inZone) {
+              // Hold objective while angling front armor to enemy (or map center)
               order.throttle = 0;
-              const toEnemy = angleTo(u.x, u.y, target.x, target.y);
-              const diff = angDiff(u.heading, toEnemy);
-              order.steer = Math.abs(diff) > 160 ? clamp(Math.round((diff / Math.max(1, spec.turnRate)) * FP), -FP, FP) : 0;
+              if (target) {
+                const toEnemy = angleTo(u.x, u.y, target.x, target.y);
+                const diff = angDiff(u.heading, toEnemy);
+                order.steer = Math.abs(diff) > 160 ? clamp(Math.round((diff / Math.max(1, spec.turnRate)) * FP), -FP, FP) : 0;
+              } else {
+                order.steer = 0;
+              }
               moved = true;
-            } else if (!inZone && objFields[objIdx]) {
+            } else if (objFields[objIdx]) {
               const step = stepFromField(objFields[objIdx], u.x, u.y);
               if (step) {
                 const mv = steerToPoint(u, spec, step[0], step[1], false);
